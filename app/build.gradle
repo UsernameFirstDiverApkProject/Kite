@@ -1,0 +1,69 @@
+plugins {
+    id 'com.android.application'
+}
+
+// 1.9.4：release 不再使用公开的 debug 签名。
+// 签名信息从根目录 keystore.properties 读取（该文件不入库）；没有它时 assembleRelease 产出未签名 APK，
+// 由 apksigner 用项目 release 密钥另行签名。
+def keystorePropsFile = rootProject.file("keystore.properties")
+def keystoreProps = new Properties()
+if (keystorePropsFile.exists()) {
+    keystorePropsFile.withInputStream { keystoreProps.load(it) }
+}
+
+android {
+    namespace 'com.kitesol.app'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.kitesol.app"
+        minSdk 24
+        targetSdk 34
+        versionCode 23
+        versionName "1.9.4"
+    }
+
+    signingConfigs {
+        release {
+            if (keystorePropsFile.exists()) {
+                storeFile rootProject.file(keystoreProps['storeFile'])
+                storePassword keystoreProps['storePassword']
+                keyAlias keystoreProps['keyAlias']
+                keyPassword keystoreProps['keyPassword']
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (keystorePropsFile.exists()) signingConfig signingConfigs.release
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+android {
+    packagingOptions {
+        jniLibs { useLegacyPackaging = true }
+    }
+    androidResources {
+        noCompress 'onnx'
+    }
+    defaultConfig {
+        ndk { abiFilters 'arm64-v8a' }
+    }
+}
+
+dependencies {
+    implementation files('libs/sherpa-onnx.aar')
+    implementation files('libs/onnxruntime-android-1.19.2-jni.aar')
+    implementation 'org.jetbrains.kotlin:kotlin-stdlib:1.9.22'
+
+
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.11.1'
+}

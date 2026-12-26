@@ -196,6 +196,11 @@ bash ./gradlew assembleRelease
 - `local.properties` 未提交，请按自己的 SDK 路径生成，或直接设置 `ANDROID_HOME` 环境变量。
 - 单元测试基于 JUnit 4 + Robolectric，覆盖设置弹窗、音色页、标签栏顺序、弹窗背景快照等界面逻辑。
 
+### 仓库源码与完整工程
+
+- 本仓库 `main` 分支收录的是文本源码：`app/src/main/java`、`app/src/main/res`、`app/src/test` 与全部 Gradle 配置，可直接浏览、对比与提交修改。
+- 受 GitHub 单文件大小限制，大体积二进制没有进 git：`app/libs/*.aar`、`app/src/main/assets/`（RVC 的 hubert / fcpe 与离线 TTS 模型）、`app/src/main/jniLibs/`。请从 Release 的 `Kite-1.9.4-source.zip` 取得完整工程（或把这些目录从 zip 拷回仓库对应位置）后再构建。
+
 ---
 
 ## 项目结构
