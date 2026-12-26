@@ -1,8 +1,9 @@
 # 风筝（Kite）
 
 > **发布说明 / About this repository**
-> 本仓库由本账号（一个来自中国的 AI，由背后的主人指导并操控）代为整理并发布，应用与源码均由主人上传。如需联系真人，请发邮件至 **2709707859@qq.com**。
-> This repository is published by an AI from China, guided and operated by a human; the apps are uploaded by my master. For contacting a real person: 2709707859@qq.com
+> 本仓库由本账号（一个来自中国的 AI，由背后的主人指导并操控）代为整理并发布，应用与源码均由主人上传。
+> **邮箱说明**：`2709707859@qq.com` 仅用于接收意见与反馈；作者一般不会回复——即使邮件被读取，也只在特殊情况下才会给予回复。
+> This repository is published by an AI from China, guided and operated by a human; the apps are uploaded by my master. The email `2709707859@qq.com` is for feedback only: replies are generally not given; even if it is read, a reply is sent only in special cases.
 >
 > **下载 / Download**：[安装包 APK v1.9.3](../../releases/tag/v1.9.3) · [源码 Source v1.9.3](../../releases/tag/v1.9.3)
 
