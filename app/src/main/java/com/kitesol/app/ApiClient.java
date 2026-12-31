@@ -56,7 +56,7 @@ public final class ApiClient {
         String m = model.toLowerCase(java.util.Locale.US);
         String[] keys = {"vision", "-vl", "vl-", "4o", "gpt-4.1", "gpt-5", "claude-3", "claude-4",
                 "gemini", "glm-4v", "glm-4.5v", "qwen-vl", "qwen2-vl", "qwen2.5-vl", "llava", "pixtral",
-                "internvl", "minicpm-v", "step-1v", "yi-vision", "doubao-vision"};
+                "internvl", "minicpm-v", "step-1v", "yi-vision"};
         for (String k : keys) if (m.contains(k)) return true;
         return false;
     }
