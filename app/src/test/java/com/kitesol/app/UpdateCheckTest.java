@@ -8,6 +8,7 @@ import org.robolectric.annotation.Config;
 import java.util.List;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 @RunWith(RobolectricTestRunner.class)
@@ -40,5 +41,25 @@ public class UpdateCheckTest {
     public void emptyBodyGivesNoNotes() {
         assertTrue(UpdateChecker.parseNotes("").isEmpty());
         assertTrue(UpdateChecker.parseNotes(null).isEmpty());
+    }
+
+    @Test
+    public void shaLineIsParsedFromReleaseBody() {
+        String hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        String body = "## 校验值\nKite-1.9.5.apk SHA-256：`" + hex + "`\n"
+                + "签名证书 SHA-256：`ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff`\n";
+        assertEquals(hex, UpdateChecker.expectedSha(body));
+        assertEquals("", UpdateChecker.expectedSha("## 更新内容\n- 没有校验行\n"));
+        assertEquals("", UpdateChecker.expectedSha(null));
+    }
+
+    @Test
+    public void onlyPlainSemverTagsCount() {
+        assertTrue(UpdateChecker.isReleaseTag("v1.9.5"));
+        assertTrue(UpdateChecker.isReleaseTag("1.9.5"));
+        assertFalse(UpdateChecker.isReleaseTag("v1.9.5-rc1"));
+        assertFalse(UpdateChecker.isReleaseTag("v1.10"));
+        assertFalse(UpdateChecker.isReleaseTag("nightly"));
+        assertFalse(UpdateChecker.isReleaseTag(null));
     }
 }

@@ -41,7 +41,7 @@ public final class RvcEngine {
     private static final int SR_OUT = 48000;
     private static final int HOP = 480;        // 48 kHz 下每帧 10 ms
     private static final int XFADE_FRAMES = 5; // 块间 50 ms 交叉淡化
-    private static final int MAX_SEG_SEC = 8;  // 长句分段，控制内存与单次耗时
+    private static final int MAX_SEG_SEC = 6;  // 长句分段，控制内存与单次耗时（1.9.6：8 → 6，首遍成功率更高）
 
     private static final Object BASE_LOCK = new Object();
     private static boolean baseReady = false;
@@ -101,7 +101,7 @@ public final class RvcEngine {
             try {
                 so.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
                 int n = Runtime.getRuntime().availableProcessors();
-                so.setIntraOpNumThreads(Math.max(2, Math.min(4, n <= 2 ? 2 : n - 2)));
+                so.setIntraOpNumThreads(Math.max(2, Math.min(6, n - 1)));
             } catch (Throwable ignored) {}
             hubert = e.createSession(h.getAbsolutePath(), so);
             fcpe = e.createSession(f.getAbsolutePath(), so);
@@ -159,7 +159,7 @@ public final class RvcEngine {
         try {
             so.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
             int n = Runtime.getRuntime().availableProcessors();
-            so.setIntraOpNumThreads(Math.max(2, Math.min(4, n <= 2 ? 2 : n - 2)));
+            so.setIntraOpNumThreads(Math.max(2, Math.min(6, n - 1)));
         } catch (Throwable ignored) {}
         OrtSession s = env.createSession(model.getAbsolutePath(), so);
         closeVoiceSession();
@@ -257,28 +257,33 @@ public final class RvcEngine {
             if (cancelled(progress)) return false;
             rememberError("");
             boolean ok = false;
+            String firstErr = "";
             String err = "";
             try {
                 ok = convertOnce(ctx, in, out, rvcId, semitones, progress, MAX_SEG_SEC);
             } catch (Throwable t) {
                 err = brief(t);
+                firstErr = err;
                 android.util.Log.w(TAG, "RVC convert failed: " + t);
             }
             if (!ok && !cancelled(progress)) {
-                // 第一次失败：清掉可能状态异常的音色会话，缩短分段再试一次。
+                // 第一次失败：清掉可能状态异常的音色会话，缩短分段再试一次（1.9.6：6s 段 → 3s 段）。
                 try { closeVoiceSession(); } catch (Throwable ignored) {}
+                try { System.gc(); } catch (Throwable ignored) {}
                 if (progress != null) progress.onProgress(0.02f, "重新加载音色，重试合成…");
                 try {
-                    ok = convertOnce(ctx, in, out, rvcId, semitones, progress, 4);
+                    ok = convertOnce(ctx, in, out, rvcId, semitones, progress, 3);
                 } catch (Throwable t) {
-                    err = brief(t);
+                    String e2 = brief(t);
+                    err = firstErr.isEmpty() ? e2 : (firstErr + " → " + e2);
                     android.util.Log.w(TAG, "RVC convert retry failed: " + t);
                 }
             }
             if (ok) {
                 rememberError("");
                 if (progress != null) progress.onProgress(1f, "合成完成");
-            } else if (!cancelled(progress) && !err.isEmpty()) {
+            } else if (!cancelled(progress)) {
+                if (err.isEmpty()) err = firstErr.isEmpty() ? "未知错误" : firstErr;
                 rememberError(err);
             }
             return ok;
@@ -316,6 +321,8 @@ public final class RvcEngine {
 
             float[] x16 = resample(raw, srIn, SR16);
             if (x16.length < 400) throw new IllegalStateException("音频太短");
+            // 1.9.6：合成速度优化——先切掉 TTS 开头 / 结尾的静音，RVC 的窗口数（= 推理次数）会明显减少。
+            x16 = trimSilence(x16, SR16);
 
             // 先切段，知道总段数才能给出真实进度。
             java.util.ArrayList<float[]> segs = new java.util.ArrayList<>();
@@ -333,6 +340,8 @@ public final class RvcEngine {
             if (segs.isEmpty()) throw new IllegalStateException("音频切段失败");
 
             FloatList all = new FloatList(Math.max(1024, x16.length * 3));
+            int produced = 0;
+            int skipped = 0;
             for (int i = 0; i < segs.size(); i++) {
                 if (cancelled(progress)) return false;
                 float base = 0.12f + 0.80f * (i / (float) segs.size());
@@ -341,11 +350,15 @@ public final class RvcEngine {
                 float[] conv = convertSegment(voice, segs.get(i), semitones, L, progress, base, span, stage);
                 if (conv == null) {
                     if (cancelled(progress)) return false;
-                    throw new IllegalStateException("分段 " + (i + 1) + "/" + segs.size() + " 无有效语音");
+                    // 1.9.6：某一段是纯静音 / 没有有效语音时只跳过这一段，不再整段重来。
+                    skipped++;
+                    continue;
                 }
                 all.addAll(conv);
+                produced++;
             }
             if (cancelled(progress)) return false;
+            if (produced == 0) throw new IllegalStateException("没有合成出有效语音（" + segs.size() + " 段全部为空）");
             float[] y = all.toArray();
             if (y.length < 480) throw new IllegalStateException("合成结果过短");
             if (progress != null) progress.onProgress(0.95f, "生成音频");
@@ -472,7 +485,21 @@ public final class RvcEngine {
                 feed.put("phone", tp);
                 feed.put("pitch", tpi);
                 feed.put("pitchf", tpf);
-                OrtSession.Result rr = voice.run(feed);
+                // 1.9.6：单窗口偶发推理异常时先在本窗口重试一次，不用整段重来。
+                OrtSession.Result rr = null;
+                Throwable last = null;
+                for (int attempt = 0; attempt < 2 && rr == null; attempt++) {
+                    try {
+                        rr = voice.run(feed);
+                    } catch (Throwable t) {
+                        last = t;
+                        if (attempt == 0) { try { Thread.sleep(25); } catch (InterruptedException ignored) {} }
+                    }
+                }
+                if (rr == null) {
+                    if (last instanceof Exception) throw (Exception) last;
+                    throw new RuntimeException(last);
+                }
                 try {
                     OnnxTensor ot = (OnnxTensor) rr.get(0);
                     FloatBuffer fb = ot.getFloatBuffer();
@@ -526,6 +553,34 @@ public final class RvcEngine {
             acc[acc.length - 1 - i] *= w;
         }
         return acc;
+    }
+
+    /** 1.9.6：切掉首尾静音（保留 60~100 ms 余量），减少后面无意义的 RVC 窗口推理次数。 */
+    private static float[] trimSilence(float[] x, int sr) {
+        if (x == null || x.length < 1600) return x;
+        int win = Math.max(80, sr / 50); // 20 ms 一帧
+        int frames = x.length / win;
+        if (frames < 4) return x;
+        float peak = 0f;
+        float[] rms = new float[frames];
+        for (int f = 0; f < frames; f++) {
+            double e = 0;
+            int off = f * win;
+            for (int i = 0; i < win; i++) { float v = x[off + i]; e += v * v; }
+            rms[f] = (float) Math.sqrt(e / win);
+            if (rms[f] > peak) peak = rms[f];
+        }
+        if (peak < 1e-4f) return x;
+        float th = Math.max(0.0035f, peak * 0.035f);
+        int first = -1, last = -1;
+        for (int f = 0; f < frames; f++) {
+            if (rms[f] >= th) { if (first < 0) first = f; last = f; }
+        }
+        if (first < 0 || last < 0) return x;
+        int start = Math.max(0, first * win - (int) (0.06f * sr));
+        int end = Math.min(x.length, (last + 1) * win + (int) (0.10f * sr));
+        if (end - start < 1600) return x;
+        return java.util.Arrays.copyOfRange(x, start, end);
     }
 
     private static int findQuietSplit(float[] x, int from, int to) {

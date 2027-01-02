@@ -44,7 +44,7 @@ public final class Archive {
         return new SecretKeySpec(raw, "AES");
     }
 
-    private static byte[] seal(byte[] plain) throws Exception {
+    static byte[] seal(byte[] plain) throws Exception {
         byte[] iv = new byte[12];
         new java.security.SecureRandom().nextBytes(iv);
         Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
@@ -188,6 +188,11 @@ public final class Archive {
             JSONObject pj = payload.optJSONObject("persona");
             if (pj == null) throw new Exception("包里没有人设");
             Persona p = Persona.fromJson(pj);
+            // 1.9.5：包里的 avatar / bgPath / bgType 来自不可信的字符串（可能是本机任意路径），一律清空；
+            // 只有下面从包内资产拷贝出来的文件才会写回这几个字段。
+            p.avatar = "";
+            p.bgPath = "";
+            p.bgType = "";
             String title = payload.optString("title", p.name);
             if (title.trim().isEmpty()) title = "导入的对话";
 
@@ -212,37 +217,45 @@ public final class Archive {
                     File dst = new File(bgDir, "bg_" + System.currentTimeMillis() + ext(src.getName()));
                     copy(new FileInputStream(src), new FileOutputStream(dst), true);
                     p.bgPath = dst.getAbsolutePath();
+                    p.bgType = bgTypeOf(src.getName());
                 }
             }
 
-            Store.Chat chat = store.create(title, p);
-            List<Store.Msg> msgs = new ArrayList<>();
             JSONArray arr = payload.optJSONArray("messages");
+            // 1.9.5：先把消息数校验完再建对话，超限的包不会在列表里留下一条空对话
             if (arr != null && arr.length() > MAX_MESSAGES) throw new Exception("对话包过大：消息过多");
-            if (arr != null) {
-                File imgDir = new File(c.getFilesDir(), "chat_img");
-                if (!imgDir.exists()) imgDir.mkdirs();
-                for (int i = 0; i < arr.length(); i++) {
-                    JSONObject o = arr.optJSONObject(i);
-                    if (o == null) continue;
-                    String img = "";
-                    String asset = o.optString("img", "");
-                    if (!asset.isEmpty()) {
-                        File src = assetOf(tmp, asset);
-                        if (src != null) {
-                            File dst = new File(imgDir, "img_" + System.currentTimeMillis() + "_" + i + ext(src.getName()));
-                            copy(new FileInputStream(src), new FileOutputStream(dst), true);
-                            img = dst.getAbsolutePath();
+            Store.Chat chat = store.create(title, p);
+            try {
+                List<Store.Msg> msgs = new ArrayList<>();
+                if (arr != null) {
+                    File imgDir = new File(c.getFilesDir(), "chat_img");
+                    if (!imgDir.exists()) imgDir.mkdirs();
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject o = arr.optJSONObject(i);
+                        if (o == null) continue;
+                        String img = "";
+                        String asset = o.optString("img", "");
+                        if (!asset.isEmpty()) {
+                            File src = assetOf(tmp, asset);
+                            if (src != null) {
+                                File dst = new File(imgDir, "img_" + System.currentTimeMillis() + "_" + i + ext(src.getName()));
+                                copy(new FileInputStream(src), new FileOutputStream(dst), true);
+                                img = dst.getAbsolutePath();
+                            }
                         }
+                        msgs.add(new Store.Msg(o.optBoolean("u", false), o.optString("t", ""),
+                                o.optString("k", ""), img));
                     }
-                    msgs.add(new Store.Msg(o.optBoolean("u", false), o.optString("t", ""),
-                            o.optString("k", ""), img));
                 }
+                store.saveMessages(chat.id, msgs);
+                JSONObject mem = payload.optJSONObject("memory");
+                if (mem != null) store.saveMemory(chat.id, mem);
+                store.savePersona(chat.id, p);
+            } catch (Exception half) {
+                // 1.9.5：导入中途失败时把半成品对话删掉，不留垃圾
+                try { store.delete(chat.id); } catch (Exception ignored) {}
+                throw half;
             }
-            store.saveMessages(chat.id, msgs);
-            JSONObject mem = payload.optJSONObject("memory");
-            if (mem != null) store.saveMemory(chat.id, mem);
-            store.savePersona(chat.id, p);
 
             // 1.9.4：旧对话包里的 apiUrl / model 一律忽略——接口地址与模型只能在本机设置里手动修改，
             // 防止被伪造的对话包静默把请求（连同 API Key）改发到第三方地址。旧包仍可正常导入。
@@ -250,6 +263,61 @@ public final class Archive {
         } finally {
             deleteTree(tmp);
         }
+    }
+
+    /** 1.9.5：导入前预览对话包基本信息（只读 payload.enc，不落盘、不建对话）。 */
+    public static JSONObject preview(InputStream in) throws Exception {
+        JSONObject out = new JSONObject();
+        JSONObject payload = null;
+        ZipInputStream zis = new ZipInputStream(in);
+        ZipEntry e;
+        byte[] buf = new byte[8192];
+        int entries = 0;
+        try {
+            while ((e = zis.getNextEntry()) != null) {
+                if (++entries > MAX_ENTRIES) throw new Exception("对话包过大：条目过多");
+                if (PAYLOAD.equals(e.getName())) {
+                    ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                    int n;
+                    long got = 0;
+                    while ((n = zis.read(buf)) > 0) {
+                        got += n;
+                        if (got > MAX_PAYLOAD) throw new Exception("对话包过大：内容超过上限");
+                        bo.write(buf, 0, n);
+                    }
+                    payload = new JSONObject(new String(open(bo.toByteArray()), "UTF-8"));
+                    break;
+                }
+                zis.closeEntry();
+            }
+        } finally {
+            try { zis.close(); } catch (Exception ignored) {}
+        }
+        if (payload == null) throw new Exception("不是风筝的对话包");
+        if (!MAGIC.equals(payload.optString("magic"))) throw new Exception("文件格式或密码不对");
+        JSONObject pj = payload.optJSONObject("persona");
+        String name = pj == null ? "" : pj.optString("name", "");
+        String title = payload.optString("title", "");
+        if (title.trim().isEmpty()) title = name.isEmpty() ? "导入的对话" : name;
+        JSONArray arr = payload.optJSONArray("messages");
+        JSONObject mem = payload.optJSONObject("memory");
+        out.put("title", title);
+        out.put("name", name);
+        out.put("count", arr == null ? 0 : arr.length());
+        out.put("hasMemory", mem != null && mem.length() > 0);
+        out.put("hasAvatar", !payload.optString("avatarAsset", "").isEmpty());
+        out.put("hasBg", !payload.optString("bgAsset", "").isEmpty());
+        return out;
+    }
+
+    /** 根据背景文件名推断是图片还是视频（应用自己导出的包是 .vid / .img）。 */
+    private static String bgTypeOf(String name) {
+        String n = name == null ? "" : name.toLowerCase(java.util.Locale.US);
+        if (n.endsWith(".vid") || n.endsWith(".mp4") || n.endsWith(".webm")
+                || n.endsWith(".mkv") || n.endsWith(".mov") || n.endsWith(".3gp")) return "video";
+        if (n.endsWith(".img") || n.endsWith(".jpg") || n.endsWith(".jpeg") || n.endsWith(".png")
+                || n.endsWith(".webp") || n.endsWith(".gif")) return "image";
+        return "";
     }
 
     /** 资产名只允许纯文件名（字母数字下划线点横线），且规范化后必须仍在临时目录内。 */

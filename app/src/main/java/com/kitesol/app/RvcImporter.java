@@ -366,8 +366,8 @@ public final class RvcImporter {
             m.note = (desc + (author.isEmpty() ? "" : " · " + author)).trim();
             if (o.has("outFrames")) {
                 int of = o.optInt("outFrames", m.outFrames);
-                // 1.9.4：只接受合理范围，防止被构造的 meta.json 造成异常内存分配
-                if (of >= 16 && of <= 200) m.outFrames = of;
+                // 1.9.5：RVC v2 实际只使用 35（f0=50Hz）或 55（f0=60Hz），其他值按默认/b50 推导
+                if (of == 35 || of == 55) m.outFrames = of;
             }
             int emb = o.optInt("embChannels", 768);
             if (emb != 768) throw new IllegalStateException("暂只支持 RVC v2（768 维）音色");

@@ -178,9 +178,9 @@ public final class VoiceProgressBar extends View {
                 sub = "进度条会跟着声音走";
                 break;
             case DONE:
-                label = "播放完成";
+                label = "试听完成";
                 rightText = durMs > 0 ? time(durMs) : "100%";
-                sub = "点下方按钮可以再试听一次";
+                sub = "声音没问题的话，现在就可以正常使用；想再听一次点下方按钮";
                 break;
             case ERROR:
                 label = "合成失败";

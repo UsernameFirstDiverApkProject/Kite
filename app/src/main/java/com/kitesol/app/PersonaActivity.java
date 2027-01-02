@@ -54,6 +54,8 @@ public class PersonaActivity extends Activity {
             }
         }
         if (chatName == null || chatName.trim().isEmpty()) chatName = "未命名对话";
+        // 1.9.6：新建角色默认套用最近一次「使用」过的音色模板（不再是原声）；手动选过/编辑中的不动。
+        if (!editing) p.voice = VoiceBank.defaultMix(this);
 
         FrameLayout root = new FrameLayout(this);
         root.addView(new FrostView(this), new FrameLayout.LayoutParams(-1, -1));
@@ -363,6 +365,7 @@ public class PersonaActivity extends Activity {
         activeDialog = VoicePicker.show(this, p.voice, new VoicePicker.Listener() {
             @Override public void onPick(VoiceBank.Mix mix) {
                 p.voice = mix.copy();
+                VoiceBank.markLastUsed(PersonaActivity.this, p.voice);
                 if (voiceRow != null) voiceRow.setValue(VoiceBank.pickerName(p.voice));
             }
 
@@ -374,22 +377,26 @@ public class PersonaActivity extends Activity {
 
     /** 完整音色管理 / 导入 / 调试页；关闭后自动回到「可选声音」列表，新保存的音色马上可选。 */
     private void openVoiceManager() {
-        String sample = greetField == null || greetField.getText() == null ? "" : greetField.getText().toString().trim();
-        if (sample.isEmpty()) sample = "……你来了。坐吧，外面风大。";
-        sample = sample.replaceAll("[（）()]", "").trim();
-        if (sample.length() > 44) sample = sample.substring(0, 44);
+        // 1.9.6：调试 / 试听统一读完整示例句（开场白往往只有「哼」一声，听不出音色好坏）。
+        String nm = nameField == null || nameField.getText() == null ? "" : nameField.getText().toString().trim();
+        if (nm.isEmpty() && p != null && p.name != null) nm = p.name.trim();
+        String sample = nm.isEmpty()
+                ? "你好呀，这就是我现在说话的声音，你听听看喜不喜欢。"
+                : "你好呀，我是" + nm + "。这就是我用现在这个声音说话的样子，你听听看。";
+        if (sample.length() > 60) sample = sample.substring(0, 60);
         final String readSample = sample;
         activeDialog = VoiceSheet.open(this, p.voice, readSample, new VoiceSheet.Listener() {
             @Override public void onApply(VoiceBank.Mix mix) {
                 p.voice = mix.copy();
+                VoiceBank.markLastUsed(PersonaActivity.this, p.voice);
                 if (voiceRow != null) voiceRow.setValue(VoiceBank.pickerName(p.voice));
             }
 
             @Override public void onPreview(VoiceBank.Mix mix, String text) {
                 if (preview == null) preview = new VoiceBank.Preview(PersonaActivity.this, null);
                 preview.stop();
-                String s = text == null || text.trim().isEmpty() ? "……你来了。坐吧，外面风大。" : text;
-                if (s.length() > 44) s = s.substring(0, 44);
+                String s = text == null || text.trim().isEmpty() ? readSample : text;
+                if (s.length() > 60) s = s.substring(0, 60);
                 preview.speak(s, mix);
             }
         }, () -> {

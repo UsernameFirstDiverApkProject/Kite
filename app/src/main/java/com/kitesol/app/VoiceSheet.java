@@ -415,11 +415,12 @@ public final class VoiceSheet {
             VoiceBank.Template saved = VoiceBank.Library.save(a, tpl);
             if (saved == null) { Tip.show(a, "没保存成功，再试一次"); return; }
             work.apply(saved);
+            VoiceBank.markLastUsed(a, work);
             listener.onApply(work.copy());
             dlg.dismiss();
             renderContent();
             if (saved.isRvc()) RvcEngine.prewarm(a, saved.rvcId);
-            Tip.show(a, "已保存「" + saved.name + "」，创建角色时可选声音里就能选它");
+            Tip.show(a, "已保存「" + saved.name + "」，已设为当前使用的声音");
         });
         dlg.show();
     }
@@ -443,10 +444,12 @@ public final class VoiceSheet {
         work.apply(t);
         applyChange();
         if (t.isRvc()) RvcEngine.prewarm(a, t.rvcId);
-        Tip.show(a, "已使用音色：" + t.name);
+        Tip.show(a, "已使用音色：" + t.name + "，回到对话会一直用这个声音");
     }
 
     private void applyChange() {
+        // 1.9.6：记住「最近使用」的模板：回到聊天 / 新建角色都默认用它。
+        VoiceBank.markLastUsed(a, work);
         listener.onApply(work.copy());
         renderContent();
     }
@@ -608,10 +611,11 @@ public final class VoiceSheet {
                 return;
             }
             work.apply(t);
+            VoiceBank.markLastUsed(a, work);
             listener.onApply(work.copy());
             dlg.dismiss();
             renderContent();
-            Tip.show(a, "已导入：" + t.name);
+            Tip.show(a, "已导入并设为当前声音：" + t.name);
         });
         dlg.show();
     }
@@ -656,6 +660,7 @@ public final class VoiceSheet {
             if (t.id.equals(work.templateId)) {
                 if (!work.neutral) work.clear();
                 else { work.templateId = ""; work.templateName = ""; }
+                VoiceBank.markLastUsed(a, work);
                 listener.onApply(work.copy());
             }
             dlg.dismiss();

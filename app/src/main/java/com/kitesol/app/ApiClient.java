@@ -56,7 +56,7 @@ public final class ApiClient {
         String m = model.toLowerCase(java.util.Locale.US);
         String[] keys = {"vision", "-vl", "vl-", "4o", "gpt-4.1", "gpt-5", "claude-3", "claude-4",
                 "gemini", "glm-4v", "glm-4.5v", "qwen-vl", "qwen2-vl", "qwen2.5-vl", "llava", "pixtral",
-                "internvl", "minicpm-v", "step-1v", "yi-vision"};
+                "internvl", "minicpm-v", "step-1v", "yi-vision", "doubao-vision"};
         for (String k : keys) if (m.contains(k)) return true;
         return false;
     }
@@ -78,7 +78,13 @@ public final class ApiClient {
                 return;
             }
 
-            boolean useFree = !hasImage && (FreePool.enabled(c) || keyless);
+            // 1.9.5：儿童模式（推算年龄 < 10）禁止使用第三方免费线路，只允许用户自己填的接口
+            boolean child = prof != null && prof.childMode();
+            if (child && keyless) {
+                MAIN.post(() -> cb.fail("儿童模式下只允许使用你自己填写的接口，请先到设置里填写 API Key。"));
+                return;
+            }
+            boolean useFree = !hasImage && !child && (FreePool.enabled(c) || keyless);
 
             if (useFree) {
                 String lastErr = null;

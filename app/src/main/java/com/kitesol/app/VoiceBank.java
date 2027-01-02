@@ -33,8 +33,39 @@ public final class VoiceBank {
 
     public static final String CODE_PREFIX = "KITE-VOICE:";
     static final String PREF_KEY = "voice_templates";
+    static final String PREF_LAST = "voice_last_template";
 
     private VoiceBank() {}
+
+    /**
+     * 1.9.6：记住最近一次「使用 / 应用」的音色模板。
+     * 回到对话页、新建对话时都默认用这个模板；选回「原声」时清掉。
+     */
+    public static void markLastUsed(Context c, Mix m) {
+        if (c == null) return;
+        String id = (m != null && m.enabled && !m.neutral && m.hasRvc() && m.rvcId != null && !m.rvcId.isEmpty())
+                || (m != null && m.enabled && !m.neutral && m.templateId != null && !m.templateId.isEmpty())
+                ? (m.templateId == null ? "" : m.templateId) : "";
+        try {
+            c.getSharedPreferences(Store.PREF, Context.MODE_PRIVATE).edit()
+                    .putString(PREF_LAST, id).apply();
+        } catch (Throwable ignored) {}
+    }
+
+    /** 新建角色 / 新对话的默认声音：最近一次使用过的模板（模型还在的话），否则原声。 */
+    public static Mix defaultMix(Context c) {
+        Mix out = new Mix();
+        if (c == null) return out;
+        try {
+            String id = c.getSharedPreferences(Store.PREF, Context.MODE_PRIVATE).getString(PREF_LAST, "");
+            if (id == null || id.isEmpty()) return out;
+            Template t = Library.find(c, id);
+            if (t == null) return out;
+            if (t.isRvc() && !RvcEngine.hasVoice(c, t.rvcId)) return out;
+            out.apply(t);
+        } catch (Throwable ignored) {}
+        return out;
+    }
 
     /** 一条手搓音色的全部可调参数。 */
     public static final class Tone {
@@ -555,6 +586,12 @@ public final class VoiceBank {
         private int tickGen = -1;
         private boolean failureNotified;
         private final java.util.HashSet<Integer> dropped = new java.util.HashSet<>();
+        /** 1.9.6：防止同一个 TTS 片段的 onDone / onError 重复回调导致“又合成一次”。 */
+        private final java.util.HashSet<String> handledIds = new java.util.HashSet<>();
+        /** 1.9.6：整段朗读的纯文本（用于写入 / 命中 RVC 缓存）。 */
+        private String lastClean = "";
+        /** 1.9.6：播放出错标记。 */
+        private boolean playFailed;
 
         private final Runnable playTicker = new Runnable() {
             @Override public void run() {
@@ -701,6 +738,8 @@ public final class VoiceBank {
             notifiedPlay = false;
             playerStarted = false;
             failureNotified = false;
+            playFailed = false;
+            handledIds.clear();
             basePlayedMs = 0;
             curDurMs = 0;
             ui.removeCallbacksAndMessages(null);
@@ -718,6 +757,26 @@ public final class VoiceBank {
         }
 
         public void speak(String text, Mix m) {
+            // 1.9.6：不管当前是哪个朗读引擎，只要这段文字 + 这个 RVC 音色已经合成过，
+            // 就直接播放缓存文件，不再重新跑一遍 TTS + RVC（重复试听更快、也不容易失败）。
+            String sysClean = text == null ? "" : text.replaceAll("[（(][^）)]*[）)]", "").trim();
+            if (m != null && m.hasRvc() && !sysClean.isEmpty()) {
+                java.io.File hit = rvcCacheFile(ctx, m, sysClean, m.outRate());
+                if (hit.isFile() && hit.length() > 2000) {
+                    stop();
+                    final int hitGen = generation;
+                    mix = m;
+                    lastClean = sysClean;
+                    speaking = true;
+                    failureNotified = false;
+                    playerStarted = false;
+                    notifiedPlay = false;
+                    playbackLoop = false;
+                    notifySynth(hitGen, 0.97f, "读取本机缓存音色…");
+                    playOnline(hit, m, hitGen);
+                    return;
+                }
+            }
             if (isOnline(ctx) || isOfflineNeural(ctx)) {
                 speakOnline(text, m);
                 return;
@@ -725,7 +784,8 @@ public final class VoiceBank {
             if (!ready) { pendingText = text; pendingMix = m; return; }
             stop();
             mix = m == null ? new Mix() : m;
-            String clean = text == null ? "" : text.replaceAll("[（(][^）)]*[）)]", "").trim();
+            String clean = sysClean;
+            lastClean = clean;
             chunks.clear();
             chunks.addAll(split(clean));
             files.clear();
@@ -746,7 +806,9 @@ public final class VoiceBank {
         private void speakOnline(final String text, final Mix m) {
             stop();
             final int gen = generation;
+            handledIds.clear();
             failureNotified = false;
+            playFailed = false;
             files.clear();
             dropped.clear();
             playerStarted = false;
@@ -756,6 +818,7 @@ public final class VoiceBank {
             curDurMs = 0;
             final String clean = text == null ? "" : text
                     .replaceAll("[（(][^）)]*[）)]", "").replaceAll("[*#>`_]", "").trim();
+            lastClean = clean;
             if (clean.isEmpty()) { speaking = false; notifyFail(gen, "没有可朗读的文字"); return; }
             speaking = true;
             notifySynth(gen, 0.03f, "准备合成语音…");
@@ -765,8 +828,9 @@ public final class VoiceBank {
             // 同一句文本 + 同一个音色 / 变调，直接命中本机缓存，基本零延迟。
             final java.io.File cached = hasRvc ? rvcCacheFile(ctx, m, clean, rate) : null;
             if (cached != null && cached.isFile() && cached.length() > 2000) {
+                mix = m;
                 notifySynth(gen, 0.97f, "读取本机缓存音色…");
-                ui.post(() -> { if (gen == generation) playOnline(cached, m, gen); });
+                ui.post(() -> { if (gen == generation && speaking) playOnline(cached, m, gen); });
                 return;
             }
 
@@ -815,7 +879,7 @@ public final class VoiceBank {
                 final String failMsg = rvcError;
                 final java.io.File outFile = playFile;
                 ui.post(() -> {
-                    if (gen != generation) return;
+                    if (gen != generation || !speaking) return;
                     if (!synthOk) {
                         fallbackToSystem(text, m, gen);
                         return;
@@ -825,7 +889,7 @@ public final class VoiceBank {
                         if (progress == null) android.widget.Toast.makeText(ctx, failMsg,
                                 android.widget.Toast.LENGTH_SHORT).show();
                     } else {
-                        notifySynth(gen, 0.96f, "准备播放…");
+                        notifySynth(gen, 0.97f, "准备播放…");
                     }
                     playOnline(outFile, m, gen);
                 });
@@ -877,6 +941,7 @@ public final class VoiceBank {
         private void playOnline(java.io.File f, Mix m, final int gen) {
             try {
                 releasePlayer();
+                playFailed = false;
                 mp = new MediaPlayer();
                 mp.setAudioAttributes(new AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -884,15 +949,25 @@ public final class VoiceBank {
                 mp.setDataSource(f.getAbsolutePath());
                 mp.prepare();
                 if (android.os.Build.VERSION.SDK_INT >= 23) {
-                    android.media.PlaybackParams pp = new android.media.PlaybackParams();
-                    pp.setPitch(Math.max(0.72f, Math.min(1.35f, m == null ? 1f : m.outPitch())));
-                    pp.setSpeed(1f);
-                    mp.setPlaybackParams(pp);
+                    // 1.9.6：部分机型对 setPlaybackParams 的调用顺序很挑（在 Prepared 状态调用个别 ROM 会抛异常），
+                    // 单独兜住，失败就按原速播，不再整段回退系统语音。
+                    try {
+                        android.media.PlaybackParams pp = new android.media.PlaybackParams();
+                        pp.setPitch(Math.max(0.72f, Math.min(1.35f, m == null ? 1f : m.outPitch())));
+                        pp.setSpeed(1f);
+                        mp.setPlaybackParams(pp);
+                    } catch (Throwable ignored) {}
                 }
                 int session = mp.getAudioSessionId();
                 applyEq(session, m);
                 applySpace(session, m);
                 mp.setOnCompletionListener(d -> { if (gen == generation) finish(); });
+                mp.setOnErrorListener((mpx, what, extra) -> {
+                    if (gen != generation) return true;
+                    playFailed = true;
+                    finish();
+                    return true;
+                });
                 float vol = m == null ? 1f : m.outVolume();
                 mp.setVolume(vol, vol);
                 basePlayedMs = 0;
@@ -1003,6 +1078,11 @@ public final class VoiceBank {
                 index = Integer.parseInt(parts[2]);
             } catch (Exception e) { return; }
             if (gen != generation) return;
+            // 1.9.6：同一个 TTS 片段的 onDone / onError 可能被系统引擎回调两次，
+            // 以前会为此启动第二条 RVC 线程：播完后进度条又重跑一遍并卡在“合成完成 93%”。
+            // 这里按片段 id 去重，且同一句已有结果时直接忽略。
+            if (!handledIds.add(id)) return;
+            if (files.containsKey(index) || dropped.contains(index)) return;
             final java.io.File f = new java.io.File(ctx.getCacheDir(), "kite_s" + index + ".wav");
             final boolean hasFile = f.exists() && f.length() > 300;
             final Mix cur = mix;
@@ -1043,10 +1123,18 @@ public final class VoiceBank {
                         }
                     }
                     final boolean convOk = ok;
+                    final String cacheText = lastClean;
+                    final float cacheRate = cur.outRate();
                     ui.post(() -> {
                         if (fgen != generation) return;
-                        if (convOk) files.put(fi, out);
-                        else { dropped.add(fi); files.put(fi, f); }
+                        if (files.containsKey(fi) || dropped.contains(fi)) return;
+                        if (convOk) {
+                            files.put(fi, out);
+                            // 1.9.6：单句整段合成成功时写入 RVC 缓存，下次同一句话直接秒播。
+                            if (total == 1 && cacheText != null && !cacheText.isEmpty()) {
+                                saveRvcCache(out, rvcCacheFile(ctx, cur, cacheText, cacheRate));
+                            }
+                        } else { dropped.add(fi); files.put(fi, f); }
                         maybeStartPlayback(fgen);
                     });
                 }, "kite-rvc").start();
@@ -1126,10 +1214,15 @@ public final class VoiceBank {
             releasePlayer();
             final int gen = generation;
             final boolean played = notifiedPlay;
+            final boolean failed = playFailed;
+            playFailed = false;
             notifiedPlay = false;
             final OnProgress l = progress;
             if (l != null) {
-                if (played) {
+                if (failed) {
+                    failureNotified = true;
+                    ui.post(() -> { if (gen == generation) l.onFail("音频播放失败，再点一次「试听当前声音」试试"); });
+                } else if (played) {
                     ui.post(() -> { if (gen == generation) l.onDone(); });
                 } else if (!failureNotified && total > 0) {
                     failureNotified = true;

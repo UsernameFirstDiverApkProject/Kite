@@ -111,4 +111,82 @@ public class ArchiveTest {
         assertTrue(threw);
         assertTrue(!new File(c.getFilesDir().getParentFile(), "evil.txt").exists());
     }
+
+    private static byte[] craftedArchive(String payloadJson) throws Exception {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        java.util.zip.ZipOutputStream z = new java.util.zip.ZipOutputStream(out);
+        z.putNextEntry(new java.util.zip.ZipEntry("payload.enc"));
+        z.write(Archive.seal(payloadJson.getBytes("UTF-8")));
+        z.closeEntry();
+        z.close();
+        return out.toByteArray();
+    }
+
+    @Test
+    public void localPathsInsideArchiveAreNotTrusted() throws Exception {
+        Context c = RuntimeEnvironment.getApplication();
+        Store store = new Store(c);
+        org.json.JSONObject payload = new org.json.JSONObject();
+        payload.put("magic", "KITESOL-ARCHIVE-1");
+        payload.put("version", 1);
+        payload.put("title", "伪造的包");
+        org.json.JSONObject pj = new org.json.JSONObject();
+        pj.put("name", "假人");
+        pj.put("avatar", "/data/user/0/com.kitesol.app/shared_prefs/kitesol_v2.xml");
+        pj.put("bgPath", "/data/user/0/com.kitesol.app/shared_prefs/kitesol_v2.xml");
+        pj.put("bgType", "video");
+        payload.put("persona", pj);
+        payload.put("messages", new org.json.JSONArray());
+        String id = Archive.importFrom(c, store, new ByteArrayInputStream(craftedArchive(payload.toString())), "1.9.5");
+        Store.Chat back = store.get(id);
+        assertEquals("", back.persona.avatar);
+        assertEquals("", back.persona.bgPath);
+        assertEquals("", back.persona.bgType);
+    }
+
+    @Test
+    public void tooManyMessagesLeavesNoEmptyChat() throws Exception {
+        Context c = RuntimeEnvironment.getApplication();
+        Store store = new Store(c);
+        int before = store.chats().size();
+        org.json.JSONObject payload = new org.json.JSONObject();
+        payload.put("magic", "KITESOL-ARCHIVE-1");
+        payload.put("title", "超大包");
+        org.json.JSONObject pj = new org.json.JSONObject();
+        pj.put("name", "X");
+        payload.put("persona", pj);
+        org.json.JSONArray arr = new org.json.JSONArray();
+        for (int i = 0; i < 20001; i++) arr.put(new org.json.JSONObject().put("t", "x"));
+        payload.put("messages", arr);
+        boolean threw = false;
+        try {
+            Archive.importFrom(c, store, new ByteArrayInputStream(craftedArchive(payload.toString())), "1.9.5");
+        } catch (Exception e) {
+            threw = true;
+        }
+        assertTrue(threw);
+        assertEquals(before, store.chats().size());
+    }
+
+    @Test
+    public void previewReadsBasicInfoWithoutCreatingChat() throws Exception {
+        Context c = RuntimeEnvironment.getApplication();
+        Store store = new Store(c);
+        Persona p = new Persona();
+        p.name = "陈沄";
+        Store.Chat ch = store.create("资料查询", p);
+        List<Store.Msg> msgs = new ArrayList<>();
+        msgs.add(new Store.Msg(false, "开场白", ""));
+        msgs.add(new Store.Msg(true, "你好", ""));
+        store.saveMessages(ch.id, msgs);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        Archive.exportTo(out, ch, msgs, new JSONObject().put("diary", "记得"), "m", "u", "1.9.5");
+        int before = store.chats().size();
+        JSONObject pv = Archive.preview(new ByteArrayInputStream(out.toByteArray()));
+        assertEquals("资料查询", pv.getString("title"));
+        assertEquals("陈沄", pv.getString("name"));
+        assertEquals(2, pv.getInt("count"));
+        assertTrue(pv.getBoolean("hasMemory"));
+        assertEquals(before, store.chats().size());
+    }
 }

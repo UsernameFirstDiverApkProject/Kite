@@ -61,6 +61,20 @@ public class MainActivity extends Activity {
     private MessageActions speakingActions;
     private RowView settingsMemRow;
     private RowView settingsVoiceRow;
+    /** 1.9.6：试听 / 合成看门狗：超过 40 秒没有任何进度就停下并给出可操作提示，不再永远卡在 93%。 */
+    private long voiceProgressAt = 0L;
+    private final Runnable voiceStallWatch = new Runnable() {
+        @Override public void run() {
+            if (currentTab != TAB_VOICE || progressBar == null
+                    || progressBar.state() != VoiceProgressBar.SYNTH) return;
+            if (System.currentTimeMillis() - voiceProgressAt > 40000L) {
+                if (speaker != null) speaker.stop();
+                progressBar.setError("合成长时间没动静，已停下；点「试听当前声音」重试");
+                return;
+            }
+            ui.postDelayed(this, 4000);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle b) {
@@ -298,6 +312,11 @@ public class MainActivity extends Activity {
         if (chat == null || persona == null) { status.setText(""); return; }
         String line = persona.memoryText() + " · " + Memory.status(store, chat.id, persona);
         if (store.hasPending(chat.id)) line += " · 人设有改动，重启后生效";
+        // 1.9.5：正在用免费线路时在状态栏持续显示线路名（不再只提示一次）
+        if (FreePool.enabled(this) || ApiClient.key(this).trim().isEmpty()) {
+            java.util.List<FreePool.Provider> rp = FreePool.ready(this);
+            if (!rp.isEmpty()) line += " · 免费线路 " + rp.get(0).name;
+        }
         status.setText(line);
     }
 
@@ -388,9 +407,11 @@ public class MainActivity extends Activity {
         speaker = new VoiceBank.Preview(this, null);
         speaker.setOnProgress(new VoiceBank.OnProgress() {
             @Override public void onSynth(float fraction, String stage) {
+                voiceProgressAt = System.currentTimeMillis();
                 if (progressBar != null) progressBar.setSynth(fraction, stage);
             }
             @Override public void onPlay() {
+                voiceProgressAt = System.currentTimeMillis();
                 if (progressBar != null) progressBar.setPlaying();
             }
             @Override public void onPlayPos(long posMs, long durMs) {
@@ -532,6 +553,10 @@ public class MainActivity extends Activity {
         String text = input.getText().toString().trim();
         final String img = pendingImage;
         if (text.isEmpty() && img.isEmpty()) return;
+        if (Safety.blocked(text)) {          // 1.9.5：明显违法的关键词在本地直接拦下
+            Tip.show(this, "该内容无法生成");
+            return;
+        }
 
         List<Store.Msg> history = store.messages(chat.id);
         Store.Msg mine = new Store.Msg(true, text, "", img);
@@ -834,6 +859,42 @@ public class MainActivity extends Activity {
     }
 
     private void doImport(final android.net.Uri uri) {
+        // 1.9.5：先只读解析包基本信息，弹确认框给用户看（对话包可以被伪造）
+        new Thread(() -> {
+            try {
+                java.io.InputStream in = getContentResolver().openInputStream(uri);
+                if (in == null) throw new Exception("无法读取");
+                final org.json.JSONObject pv;
+                try { pv = Archive.preview(in); } finally { try { in.close(); } catch (Exception ignored) {} }
+                runOnUiThread(() -> confirmImport(uri, pv));
+            } catch (Exception e) {
+                runOnUiThread(() -> Tip.show(this, "导入失败：" + e.getMessage()));
+            }
+        }).start();
+    }
+
+    private void confirmImport(final android.net.Uri uri, final org.json.JSONObject pv) {
+        final GlassDialog d = new GlassDialog(this, "导入这个对话包？", "对话包可能被人为伪造，请确认来源可信。", false);
+        String body = "标题：" + pv.optString("title", "")
+                + "\n角色：" + (pv.optString("name", "").isEmpty() ? "（未命名）" : pv.optString("name", ""))
+                + "\n消息：" + pv.optInt("count", 0) + " 条"
+                + (pv.optBoolean("hasMemory") ? " · 含记忆摘要" : "")
+                + (pv.optBoolean("hasAvatar") ? " · 含头像" : "")
+                + (pv.optBoolean("hasBg") ? " · 含背景" : "");
+        d.addView(U.text(this, body, 13f, th.text, U.REG));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = (int) Theme.dp(this, 8f);
+        d.addView(U.text(this, "只有你自己导出的、或信任的人发来的对话包才应该导入。"
+                + "陌生人的包可能包含虚假的人设、记忆或聊天记录。", 12f, th.faint, U.REG), lp);
+        d.addButton("取消", false, d::dismiss);
+        d.addButton("导入", true, () -> {
+            d.dismiss();
+            importNow(uri);
+        });
+        d.show();
+    }
+
+    private void importNow(final android.net.Uri uri) {
         new Thread(() -> {
             try {
                 java.io.InputStream in = getContentResolver().openInputStream(uri);
@@ -899,6 +960,12 @@ public class MainActivity extends Activity {
         sw.addView(U.text(this, "启用免费线路", 14.5f, th.text, U.MED), new LinearLayout.LayoutParams(0, -2, 1f));
         final ToggleSwitch t = new ToggleSwitch(this, FreePool.enabled(this));
         t.onChange(() -> {
+            Profile profNow = Profile.load(this);
+            if (t.isChecked() && profNow != null && profNow.childMode()) {   // 1.9.5：儿童模式禁用第三方免费线路
+                t.setChecked(false, false);
+                Tip.show(this, "儿童模式下不能开启免费线路，请使用自己的接口");
+                return;
+            }
             if (t.isChecked()
                     && !getSharedPreferences(Store.PREF, MODE_PRIVATE).getBoolean("free_notice_ok", false)) {
                 t.setChecked(false, false);
@@ -908,12 +975,14 @@ public class MainActivity extends Activity {
                     t.setChecked(true, false);
                     FreePool.setEnabled(this, true);
                     updateVisionButton();
+                    refreshStatus();
                     Tip.show(this, "已切到免费线路");
                 });
                 return;
             }
             FreePool.setEnabled(this, t.isChecked());
             updateVisionButton();
+            refreshStatus();
             Tip.show(this, t.isChecked() ? "已切到免费线路" : "已回到自己的接口");
         });
         sw.addView(t);
@@ -949,6 +1018,7 @@ public class MainActivity extends Activity {
         d.addButton("同意并启用", true, () -> {
             d.dismiss();
             FreePool.setEnabled(this, true);
+            refreshStatus();
             Tip.show(this, "已启用免费线路");
         });
         d.show();
@@ -995,11 +1065,17 @@ public class MainActivity extends Activity {
                     editProviderKey(p, list, d);
                     return;
                 }
+                Profile profNow = Profile.load(this);
+                if (profNow != null && profNow.childMode()) {
+                    Tip.show(this, "儿童模式下不能开启免费线路");
+                    return;
+                }
                 if (!p.requiresKey) {
                     confirmZeroAuth(p);
                     return;
                 }
                 FreePool.setEnabled(this, true);
+                refreshStatus();
                 Tip.show(this, "已启用，优先走 " + p.name);
             });
             if (p.requiresKey && !hasKey) continue;
@@ -1106,6 +1182,19 @@ public class MainActivity extends Activity {
         d.addView(boxed(url));
         d.addView(boxed(model));
         d.addView(boxed(key));
+        // 1.9.5：密钥库降级 / 解密失败不再静默
+        String kvNote = KeyVault.note(this);
+        if (kvNote.startsWith("decrypt")) {
+            LinearLayout.LayoutParams knlp = new LinearLayout.LayoutParams(-1, -2);
+            knlp.topMargin = (int) Theme.dp(this, 4f);
+            d.addView(U.text(this, "已保存的密钥解不开了（可能换过机或系统密钥库被重置），请在下面重新填写 API Key。",
+                    11f, th.danger, U.REG), knlp);
+        } else if ("fallback".equals(kvNote)) {
+            LinearLayout.LayoutParams knlp = new LinearLayout.LayoutParams(-1, -2);
+            knlp.topMargin = (int) Theme.dp(this, 4f);
+            d.addView(U.text(this, "本机硬件密钥库不可用，密钥只能以较低保护级别保存。",
+                    11f, th.danger, U.REG), knlp);
+        }
 
         d.addView(new View(this), new LinearLayout.LayoutParams(1, (int) Theme.dp(this, 14f)));
 
@@ -1209,13 +1298,22 @@ public class MainActivity extends Activity {
 
         d.addView(new View(this), new LinearLayout.LayoutParams(1, (int) Theme.dp(this, 14f)));
         d.addView(U.text(this, "关于", 12.5f, th.sub, U.MED));
-        d.addView(U.text(this, "风筝 1.9.4 · 对话内容由第三方模型生成，会发送到上面填的接口。"
+        d.addView(U.text(this, "风筝 1.9.6 · 对话内容由第三方模型生成，会发送到上面填的接口。"
                 + "生日与聊天记录只存在本机。", 11.5f, th.faint, U.REG));
         LinearLayout.LayoutParams lastLp = new LinearLayout.LayoutParams(-1, -2);
         lastLp.topMargin = (int) Theme.dp(this, 4f);
-        d.addView(U.text(this, "1.9.4 是最后一个兼容旧对话包的版本：本版及更早版本导出的对话包都能在这里导入，"
-                + "本版导出的对话包旧版本也能导入；再往后的版本将不再兼容旧对话包。",
+        d.addView(U.text(this, "1.9.4 是最后一个导出的对话包可被旧版本导入的版本；本版 1.9.6 仍完整保留旧对话包导入："
+                + "1.9.4 及更早版本导出的对话包都能在这里导入。1.9.4 与本版同包名同签名，可直接覆盖升级，不会丢数据。",
                 11.5f, th.sub, U.REG), lastLp);
+        if (UpdateChecker.cachedApkSize(this) > 0) {
+            RowView cleanRow = new RowView(this, "清理更新缓存",
+                    "已下载的更新包 " + (UpdateChecker.cachedApkSize(this) / 1024 / 1024) + " MB，安装完可删");
+            cleanRow.setOnClickListener(v -> {
+                boolean ok = UpdateChecker.clearCachedApk(this);
+                Tip.show(this, ok ? "已清理更新缓存" : "清理失败，请稍后再试");
+            });
+            d.addView(cleanRow);
+        }
 
         LinearLayout autoWrap = new LinearLayout(this);
         autoWrap.setOrientation(LinearLayout.VERTICAL);
@@ -1432,10 +1530,14 @@ public class MainActivity extends Activity {
 
     private void openVoiceSheet() { openVoiceSheet(null); }
 
+    /**
+     * 1.9.6：试听统一读一句完整的示例话，不再拿角色开场白当试听词。
+     * 开场白常常只是「哼」「嗯……」这样的语气词，合成出来就一声哼，根本听不出音色好不好。
+     */
     private String voiceSample() {
-        String sample = persona == null || persona.greeting == null ? "" : persona.greeting.replaceAll("[（()）]", "").trim();
-        if (sample.isEmpty()) sample = "……你来了。坐吧，外面风大。";
-        return sample;
+        String nm = persona == null || persona.name == null ? "" : persona.name.trim();
+        if (!nm.isEmpty()) return "你好呀，我是" + nm + "。这就是我用现在这个声音说话的样子，你听听看。";
+        return "你好呀，这就是我现在说话的声音，你听听看喜不喜欢。";
     }
 
     private VoiceSheet.Listener voiceListener() {
@@ -1444,6 +1546,7 @@ public class MainActivity extends Activity {
                 if (persona == null) return;
                 persona.voice = mix.copy();
                 store.savePersona(chat.id, persona);
+                VoiceBank.markLastUsed(MainActivity.this, persona.voice);
                 refreshStatus();
                 if (settingsVoiceRow != null) settingsVoiceRow.setValue(VoiceBank.pickerName(persona.voice));
             }
@@ -1489,12 +1592,27 @@ public class MainActivity extends Activity {
         voicePage.setVisibility(View.GONE);
         chatPage.setVisibility(View.VISIBLE);
         currentTab = TAB_CHAT;
+        // 1.9.6：回对话页时以磁盘上保存的人设为准确认当前声音，音色页刚「使用」的模板马上成为这个对话的默认声音。
+        if (chat != null && persona != null) {
+            Store.Chat fresh = store.get(chat.id);
+            if (fresh != null && fresh.persona != null && fresh.persona.voice != null) {
+                persona.voice = fresh.persona.voice.copy();
+            }
+        }
         refreshStatus();
     }
 
     private void stopVoicePreview() {
+        ui.removeCallbacks(voiceStallWatch);
         if (speaker != null) speaker.stop();
         if (progressBar != null) progressBar.reset();
+    }
+
+    /** 1.9.6：记录一次进度时间并确保看门狗在跑。 */
+    private void armVoiceWatchdog() {
+        voiceProgressAt = System.currentTimeMillis();
+        ui.removeCallbacks(voiceStallWatch);
+        ui.postDelayed(voiceStallWatch, 5000);
     }
 
     private void buildVoicePage() {
@@ -1574,6 +1692,7 @@ public class MainActivity extends Activity {
         if (persona == null) return;
         ensureSpeaker();
         speaker.stop();
+        armVoiceWatchdog();
         if (progressBar != null) progressBar.setSynth(0.01f, "准备开始试听…");
         String text = voiceSample();
         if (text.length() > 60) text = text.substring(0, 60);
@@ -1584,8 +1703,9 @@ public class MainActivity extends Activity {
     private void previewVoice(VoiceBank.Mix mix, String s) {
         ensureSpeaker();
         speaker.stop();
+        armVoiceWatchdog();
         if (progressBar != null) progressBar.setSynth(0.01f, "准备开始试听…");
-        String text = s == null || s.trim().isEmpty() ? "……你来了。坐吧，外面风大。" : s;
+        String text = s == null || s.trim().isEmpty() ? voiceSample() : s;
         text = text.replaceAll("[（）()]", "").trim();
         if (text.length() > 60) text = text.substring(0, 60);
         speaker.speak(text, mix == null ? new VoiceBank.Mix() : mix.copy());
@@ -1599,6 +1719,7 @@ public class MainActivity extends Activity {
                 if (persona == null || chat == null) return;
                 persona.voice = mix.copy();
                 store.savePersona(chat.id, persona);
+                VoiceBank.markLastUsed(MainActivity.this, persona.voice);
                 refreshStatus();
                 if (settingsVoiceRow != null) settingsVoiceRow.setValue(VoiceBank.pickerName(persona.voice));
                 if (speaker != null) speaker.stop();

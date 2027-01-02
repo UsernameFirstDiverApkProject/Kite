@@ -24,6 +24,8 @@ public final class KeyVault {
     private static final String PREFIX = "k1:";
     private static final String ALIAS = "kitesol_vault_v1";
     private static final String TRANSFORM = "AES/GCM/NoPadding";
+    /** 1.9.5：降级 / 解密失败不再无声无息，用这个标记让设置页给出提示。 */
+    private static final String PREF_NOTE = "kv_note";
 
     private KeyVault() {}
 
@@ -33,10 +35,18 @@ public final class KeyVault {
         if (raw == null || raw.isEmpty()) return "";
         if (!raw.startsWith(PREFIX)) return raw; // 旧版本明文
         try {
-            return decrypt(raw.substring(PREFIX.length()));
+            String v = decrypt(raw.substring(PREFIX.length()));
+            if (note(c).startsWith("decrypt")) sp.edit().remove(PREF_NOTE).apply();
+            return v;
         } catch (Exception e) {
+            sp.edit().putString(PREF_NOTE, "decrypt:" + prefKey).apply();
             return "";
         }
+    }
+
+    /** 密钥库状态说明："" 正常；"fallback" 只能明文保存；"decrypt:<key>" 密文解不开。 */
+    public static String note(Context c) {
+        return c.getSharedPreferences(Store.PREF, Context.MODE_PRIVATE).getString(PREF_NOTE, "");
     }
 
     public static void set(Context c, String prefKey, String value) {
@@ -47,9 +57,9 @@ public final class KeyVault {
             return;
         }
         try {
-            ed.putString(prefKey, PREFIX + encrypt(v)).apply();
+            ed.putString(prefKey, PREFIX + encrypt(v)).remove(PREF_NOTE).apply();
         } catch (Exception e) {
-            ed.putString(prefKey, v).apply();
+            ed.putString(prefKey, v).putString(PREF_NOTE, "fallback").apply();
         }
     }
 
